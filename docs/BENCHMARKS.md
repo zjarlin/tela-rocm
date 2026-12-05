@@ -1,0 +1,35 @@
+# Benchmarks — 1× Hygon K100_AI (gfx928, 64 GB, 42 GB free)
+
+All numbers are wall-clock, single process, `HIP_VISIBLE_DEVICES=1`, PyTorch 2.9 / ROCm 6.3.
+"DiT step" is one 50-block forward at 512×768×124 (packed sequence 14718 rows).
+
+## End to end
+
+| workload | steps | DiT | text encode | video VAE | audio VAE | total |
+|---|---:|---:|---:|---:|---:|---:|
+| 512×768, 39 frames | 6 | 30 s | 9 s | 9 s | 1.2 s | **44 s** |
+| 512×768, 124 frames | 6 | 140 s | 9 s | 29.3 s | 1.3 s | **190.7 s** |
+
+Peak allocated VRAM at 124 frames: 27.1 GB. Load: DiT weights 17.94 GiB int8, 128 s cold
+(safetensors → transpose → LoRA fold).
+TE: 5 s to first layer, ~8 s/prompt for 36–99 tokens.
+
+## Raw kernels
+
+| op | shape | throughput |
+|---|---|---|
+| `torch._int_mm` bf16→int8 | M=16176, K=5376, N=21504 | 120–168 TOPS |
+| weight pre-transpose to `[K,N]` | any DiT linear | 3.6 ms per matrix, once |
+| SDPA S=7042 / 10752 / 24700 | bf16, 56×128 | 13 / 32 / 166 ms |
+| bf16 GEMM (reference) | — | 60–90 TFLOPS |
+
+## What was tried and does not work
+
+* `dcc` cannot compile *any* inline `mma.sync` PTX on this board: arch 900–936 all segfault,
+  `m16n8k8/k32/k64` and `e4m3` variants included. 105/123 native C++ targets build, all 18
+  failures are MMA.
+* `hipcc` rejects `-mwavefrontsize32`.
+* comfy_kitchen's Triton backend crashes on ROCm (`libdevice has no attribute rint`);
+  `ck.registry.set_priority(["cuda","eager"])` works, but `ck.int8_linear(convrot=True)` only
+  reaches 54 TOPS vs 120–168 for `_int_mm`.
+* comfy_kitchen's HIP backend does not load here: `libamdhip64.so.7` missing.

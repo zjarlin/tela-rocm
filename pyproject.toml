@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tela-rocm"
+version = "0.1.0"
+description = "MiniMax-H3 (FL2VA) video+audio inference on AMD ROCm / Hygon DCU, in plain PyTorch"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+    "torch>=2.5",
+    "safetensors>=0.4",
+    "transformers>=4.45",
+    "av>=12",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pydantic>=2",
+]
+
+[project.scripts]
+tela-rocm = "tela_rocm.cli:main"
+
+[tool.setuptools]
+packages = ["tela_rocm"]

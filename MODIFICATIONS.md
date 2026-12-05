@@ -1,0 +1,59 @@
+# Modifications relative to `sfumato-ai/tela`
+
+Upstream: `sfumato-ai/tela` v0.4.10 (C++20 + CUDA engine, commit `a6e34eb`).
+This repository is a **re-implementation of the same model math in PyTorch for ROCm**, not a fork
+of the native tree. Per §4 of the licence, this file records what was changed.
+
+## What was reused (unchanged semantics)
+
+* **Checkpoint formats.** ConvRot INT8 (`comfy_quant`: `int8_tensorwise`, `convrot`,
+  `convrot_groupsize=256`), NVFP4-AWQ for the text encoder (`hi_first=True` nibble order and the
+  cuBLAS *blocked* scale layout), and the LoRA layout (rank-128, `qkv` as block-diagonal
+  `lora_B` + concatenated `lora_A`, alpha 384 for qkv / 128 elsewhere).
+* **Model topology.** DiT hidden 5376 / 56 heads / 128 head-dim / ffn 14336 / 50 blocks + 2 refiner
+  blocks; Qwen3-VL-32B truncated to 50 layers, hidden 5120, 64 q-heads / 8 kv-heads, MRoPE
+  (24, 20, 20), θ 5e6, no final norm; ViT3D video decoder (2048-dim, 36 blocks, patch 16×2×2,
+  temporal chunking 17/3) and BigVGAN audio decoder (32 kHz stereo).
+* **Sampling.** `ModelSamplingDiscreteFlow` with `shift=12`, `audio_shift=3` (audio scale 4.0),
+  `simple` sigma grid, `res_multistep` with `eta=0`, negative-velocity convention
+  (`model_output = -raw_head`, `x0 = x - sigma·model_output`).
+* **Prompt format.** Raw text, no chat template; `<d>…</d>` speech markers keep their released ids.
+
+## What was rewritten
+
+| area | upstream | here |
+|---|---|---|
+| language | C++20, CUDA/PTX kernels | Python, stock `torch` ops |
+| INT8 GEMM | custom `mma`/`cublasLt` W8A8 kernels | `torch._int_mm` on `[K, N]` codes, per-row activation quantization, `M` padded to 8 |
+| activation rotation | fused ConvRot (256-wide Hadamard) kernel | `x @ H` in fp32 per 256-wide group, plus a fp32 fallback for `M < 16` |
+| attention | FlashAttention-2 / SageAttention / Spark | `F.scaled_dot_product_attention` (flash adapter in bf16) |
+| NVFP4 | fused W4A16/W4A8 kernels | dequantize one projection at a time; codes stay on CPU |
+| video VAE decode | fused conv/attention kernels, spatial tiling | plain `conv3d`/`SDPA`, temporal chunking identical, **no spatial tiling** |
+| audio VAE | CUDA BigVGAN | plain `conv1d`/`conv_transpose1d` |
+| scheduler | CLI flags + presets | `render` / `serve` subcommands, one JSON body per request |
+| extras | Spark, TeaCache, pi-H3 DWD, 16 MP image path, multi-window long video, runtime LoRA, W4A8/NVFP4 DiT | **not ported** |
+
+## Known deviations
+
+* **Video VAE attention runs in bf16.** The fp32 math-attention backend materializes a
+  `S×S` score matrix and OOMs at 512×768×39; the bf16 SDPA path uses the flash adapter. Effect on
+  the 17-frame golden: rel 0.0071 → 0.0078.
+* **Text encoder rel 0.006–0.017** instead of bit-exact: the NVFP4 dequant runs in fp32 and the LM
+  GEMMs run in bf16, while the reference capture is fp32/bf16 mixed.
+* **No context-window splitting**, so one request is capped by VRAM (~124 frames at 512×768 on a
+  64 GB board; longer clips need the windowed path that is not ported).
+
+## Files
+
+```text
+tela_rocm/convrot.py        256-wide Hadamard and rotation helpers
+tela_rocm/weights.py        checkpoint readers (DiT int8, TE int8+NVFP4, VAEs), int8 GEMM, LoRA fold
+tela_rocm/dit.py            packed layout, 50-block forward, final layer, audio carry
+tela_rocm/text_encoder.py   Qwen3-VL-32B text path
+tela_rocm/vae.py            ViT3D video decoder + temporal chunking
+tela_rocm/audio_vae.py      BigVGAN audio decoder
+tela_rocm/sampler.py        simple sigma grid + res_multistep
+tela_rocm/render.py         end-to-end pipeline and mp4/wav writers
+tela_rocm/server.py         job-based FastAPI front end
+tela_rocm/cli.py            `tela-rocm render|serve`
+```
