@@ -1,0 +1,15 @@
+[Unit]
+Description=tela-rocm job API (MiniMax-H3 on Hygon DCU, inside mmh3)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+Environment=HOME=/root
+ExecStart=/usr/bin/docker exec -i mmh3 bash -lc 'cd /mmh3/user/tela_rocm && HIP_VISIBLE_DEVICES=1 exec python -m uvicorn tela_rocm.server:app --host 0.0.0.0 --port 8032'
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

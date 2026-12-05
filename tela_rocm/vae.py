@@ -252,3 +252,118 @@ class VaeDecoder:
             if progress:
                 progress(i + 1, num_chunks)
         return out
+
+
+# ------------------------------------------------------------------ encoder (first-frame conditioning)
+
+
+class VaeEncoder:
+    """Causal-conv VAE encoder: 3-channel pixels -> 24-channel normalized latents.
+
+    Mirrors comfy/ldm/minimax/vae.py EncoderFCN3D with the shipped HP18 config:
+    ch=128, ch_mult=(1,2,2,4,4,8), space_down=(2,2,2,2,1,1), time_down=(1,2,2,1,1,1),
+    2 res blocks per level, GroupNorm(32) computed per frame (temporal-isolated),
+    reflect spatial padding and zero (front-only) temporal padding.
+    """
+
+    def __init__(self, weights, device="cuda", dtype=torch.float16, clip_length=17, token_drop=3):
+        self.w = weights
+        self.device = device
+        self.dtype = dtype
+        self.clip_length = clip_length
+        self.token_drop = token_drop
+        self.ch_mult = (1, 2, 2, 4, 4, 8)
+        self.space_down = (2, 2, 2, 2, 1, 1)
+        self.time_down = (1, 2, 2, 1, 1, 1)
+        self.blocks = 2
+
+    # -- conventions
+
+    @staticmethod
+    def _norm(x, key, eps=1e-6):
+        b, c, t, h, w = x.shape
+        y = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+        y = F.group_norm(y, 32, eps=eps)
+        return y.reshape(b, t, c, h, w).permute(0, 2, 1, 3, 4)
+
+    def _norm_affine(self, x, key):
+        y = self._norm(x, key)
+        w = self.w.w[key + ".weight"].to(y.dtype).view(1, -1, 1, 1, 1)
+        b = self.w.w[key + ".bias"].to(y.dtype).view(1, -1, 1, 1, 1)
+        return y * w + b
+
+    def _conv(self, x, key, stride=(1, 1, 1), pad=(1, 1, 1), spatial_pad=None, residual=None):
+        """Causal 3D conv: reflect spatial pad, zeros in front of the time axis."""
+        pad_t, pad_h, pad_w = pad
+        sp = spatial_pad if spatial_pad is not None else (pad_w, pad_w, pad_h, pad_h)
+        if any(sp):
+            x = F.pad(x, (*sp, 0, 0), mode="reflect")
+        front = 0 if x.shape[2] == 1 else pad_t * 2
+        if front:
+            x = F.pad(x, (0, 0, 0, 0, front, 0), mode="constant")
+        w = self.w.w[key + ".weight"].to(x.dtype)
+        if x.shape[2] == 1 and pad_t:
+            # single frame: truncate the temporal taps instead of convolving zero frames
+            # (comfy CausalConv3d autopad="causal_zero")
+            w = w[:, :, -1:]
+        b = self.w.w.get(key + ".bias")
+        b = b.to(x.dtype) if b is not None else None
+        y = F.conv3d(x, w, b, stride=stride)
+        if residual is not None:
+            y = y + residual
+        return y
+
+    def _resblock(self, x, prefix, out_ch, in_ch):
+        h = F.silu(self._norm_affine(x, prefix + ".norm1"))
+        h = self._conv(h, prefix + ".conv1")
+        if in_ch != out_ch:
+            x = self._conv(x, prefix + ".nin_shortcut", pad=(0, 0, 0), spatial_pad=(0, 0, 0, 0))
+        h = F.silu(self._norm_affine(h, prefix + ".norm2"))
+        return self._conv(h, prefix + ".conv2", residual=x)
+
+    # -- forward
+
+    def encode_clip(self, pixels: torch.Tensor) -> torch.Tensor:
+        """pixels [B,3,T,H,W] in [0,1] -> latents [B,24,T',H/16,W/16] (normalized)."""
+        # the encoder consumes [-1,1] pixels: map to [0,1] first, then the ImageNet statistics
+        # (comfy MiniMaxH3VideoVAE._normalize_pixels: x.add(1).mul_(0.5).sub_(mean).div_(std))
+        x = (pixels.to(self.dtype) + 1.0) * 0.5
+        mean = self.w.pixel_mean.to(x.device, x.dtype).view(1, 3, 1, 1, 1)
+        std = self.w.pixel_std.to(x.device, x.dtype).view(1, 3, 1, 1, 1)
+        x = (x - mean) / std
+        base = 128
+        x = self._conv(x, "encoder.conv_in")
+        for lvl in range(len(self.ch_mult)):
+            out_ch = base * self.ch_mult[lvl]
+            for i in range(self.blocks):
+                prefix = f"encoder.down.{lvl}.block.{i}"
+                in_ch = base * (self.ch_mult[lvl - 1] if lvl else 1) if i == 0 else out_ch
+                x = self._resblock(x, prefix, out_ch, in_ch)
+            if self.space_down[lvl] * self.time_down[lvl] > 1:
+                x = self._conv(x, f"encoder.down.{lvl}.downsample.conv", pad=(1, 0, 0),
+                               stride=(self.time_down[lvl], self.space_down[lvl], self.space_down[lvl]),
+                               spatial_pad=(0, 1, 0, 1))
+        x = F.silu(self._norm_affine(x, "encoder.norm_out"))
+        x = self._conv(x, "encoder.conv_out")
+        # the released encoder is double_z (48 channels) and quant_conv is applied to the moments
+        x = self._conv(x, "quant_conv", pad=(0, 0, 0), spatial_pad=(0, 0, 0, 0))
+        x, _ = x.chunk(2, dim=1)
+        m = self.w.latents_mean.to(x.device, x.dtype).view(1, -1, 1, 1, 1)
+        s = self.w.latents_std.to(x.device, x.dtype).view(1, -1, 1, 1, 1)
+        return (x - m) / s
+
+    def encode(self, pixels: torch.Tensor) -> torch.Tensor:
+        """pixels [B,3,T,H,W] -> latents on the model grid (clip chunks + token drop)."""
+        b, _, t, _, _ = pixels.shape
+        if t == 1:
+            return self.encode_clip(pixels)[:, :, -1:, :, :]
+        parts = []
+        for i in range(math.ceil(t / self.clip_length)):
+            chunk = pixels[:, :, i * self.clip_length:(i + 1) * self.clip_length]
+            if chunk.shape[2] < self.clip_length:
+                chunk = torch.cat([chunk, chunk[:, :, -1:].repeat(1, 1, self.clip_length - chunk.shape[2], 1, 1)], dim=2)
+            parts.append(self.encode_clip(chunk))
+        z = torch.cat(parts, dim=2)
+        if self.token_drop:
+            z = z[:, :, :-self.token_drop]
+        return z

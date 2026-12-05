@@ -66,16 +66,36 @@ Logs go to stderr; the mp4 is H.264 yuv420p CRF 16 via PyAV.
 
 ```bash
 tela-rocm serve --port 8032
+# text -> video
 curl -s localhost:8032/v1/videos -d '{"prompt":"...","frames":124,"seed":7}' -H 'content-type: application/json'
 # -> {"id":"...","status":"queued"}
-curl -s localhost:8032/v1/videos/<id>          # progress / files / error
+# first frame -> video (multipart)
+curl -s localhost:8032/v1/videos/i2v -F image=@keyframe.png -F prompt='...' -F frames=141 -F seed=7
+curl -s localhost:8032/v1/videos/<id>               # progress / files / error
 curl -sO localhost:8032/v1/videos/<id>/video.mp4
-curl -s -X DELETE localhost:8032/v1/videos/<id>   # server-side cleanup
+curl -s -X DELETE localhost:8032/v1/videos/<id>     # drop server-side artefacts
+curl -s -X POST localhost:8032/v1/unload            # free the GPU now (409 if busy)
 ```
 
 One worker thread owns the GPU, so requests queue; `DELETE /v1/videos` wipes everything. Artefacts
 live under `$TELA_OUT` (default `/mmh3/out/tela`) and are **not** deleted automatically — call the
 DELETE route (or run the cleanup cron in `examples/`) if you hand the bytes to a client.
+
+`TELA_IDLE_SECONDS` (default 900) unloads the models after that long without work, so the board goes
+back to ~0 GB between batches; the next request pays the ~2 min reload.
+
+### Running it as a service
+
+`examples/systemd/` has two units that were used in production:
+
+* `tela-rocm.service` — on the GPU host, runs uvicorn *inside* the container
+  (`docker exec -i mmh3 …`), restarts on failure.
+* `tela-tunnel.service` — on the gateway host, keeps `ssh -N -L 8032:…` alive so the gateway can
+  reach a container port that is not published.
+
+Because the container publishes only 8031, the tunnel target is the container's bridge address
+(`10.0.2.2:8032`) or a host-side publish — do not expect `127.0.0.1:8032` on the GPU host to be
+tela; on this box that port belongs to the ComfyUI auth proxy.
 
 ## Differences from `tela`
 

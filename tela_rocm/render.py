@@ -170,8 +170,31 @@ class Renderer:
         self._log(f"text encode {ids.shape[1]} tokens ({time.time()-t0:.1f}s)")
         return h
 
+    def encode_first_frame(self, image: torch.Tensor, width: int, height: int, frames: int):
+        """RGB [1,3,H,W] float in [0,1] -> normalized 5-latent conditioning clip for the DiT keyframe."""
+        try:
+            from .vae import VaeEncoder
+        except ImportError:
+            from vae import VaeEncoder
+        t0 = time.time()
+        vw = VaeWeights(VAE, device=self.device)
+        enc = VaeEncoder(vw, device=self.device)
+        # a still keyframe is one latent frame: the reference encodes the 1-frame clip and keeps
+        # the last latent token (comfy MiniMaxH3VideoVAE.encode, x.shape[2] == 1 branch)
+        px = image.to(self.device, torch.float32)
+        if px.shape[-2:] != (height, width):
+            px = torch.nn.functional.interpolate(px, size=(height, width), mode="bilinear",
+                                                 align_corners=False)
+        clip = px.unsqueeze(2)
+        with torch.no_grad():
+            z = enc.encode_clip(clip)[:, :, -1:, :, :]
+        del enc, vw
+        torch.cuda.empty_cache()
+        self._log(f"keyframe encode {tuple(z.shape)} ({time.time()-t0:.1f}s)")
+        return z
+
     def render(self, prompt: str, width=512, height=768, frames=124, seed=0, steps=6,
-               audio=True, progress=None, text_states=None):
+               audio=True, progress=None, text_states=None, image=None):
         frames = align_frames(frames)
         lt = video_latent_t(frames)
         at = round(frames / FPS * AUDIO_LATENT_FPS)
@@ -184,9 +207,16 @@ class Renderer:
                               generator=gen, dtype=torch.float32).to(self.device)
             x_a = torch.randn(1, AUDIO_CHANNELS, AUDIO_STREAMS, at,
                               generator=gen, dtype=torch.float32).to(self.device)
-            layout = PackedLayout(txt.shape[1], lt, height // 16, width // 16, at)
-            sigmas = simple_sigmas(steps, 12.0)
             payload = {"audio_scale": 4.0, "seed": int(seed)}
+            keyframes = None
+            if image is not None:
+                z0 = self.encode_first_frame(image, width, height, frames)
+                keyframes = [{"resolved_frame_index": 0, "latent": z0}]
+                payload["keyframes"] = keyframes
+                payload["cond_video_latents"] = [z0]
+            layout = PackedLayout(txt.shape[1], lt, height // 16, width // 16, at,
+                                  keyframes=keyframes)
+            sigmas = simple_sigmas(steps, 12.0)
 
             def step(xv, xa, sigma):
                 # dit.forward returns ComfyUI's model_output (already negated velocity); the x0

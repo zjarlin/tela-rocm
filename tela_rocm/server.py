@@ -2,14 +2,21 @@
 
   POST /v1/videos        {"prompt": ..., "width":512, "height":768, "frames":124, "seed":0, "steps":6}
                          -> {"id": "...", "status": "queued"}
+  POST /v1/videos/i2v    multipart: image=<png>, prompt=..., width/height/frames/seed/steps
   GET  /v1/videos/{id}   -> {"id", "status", "progress", "files": {...}, "error": ...}
-  GET  /v1/videos/{id}/video.mp4|audio.wav   the finished artefacts
-  GET  /health           -> {"ok": true, "loaded": bool}
+  GET  /v1/videos/{id}/video.mp4|audio.wav|meta.json
+  DELETE /v1/videos/{id} drop the server-side artefacts
+  DELETE /v1/videos      drop everything
+  POST /v1/unload        free the GPU now (models reload lazily on the next job)
+  GET  /health           -> {"ok": true, "loaded": bool, ...}
 
-A single worker thread owns the GPU (the model can only live on one device), so requests queue.
+One worker thread owns the GPU (a model can only live on one device), so requests queue.
+The renderer is dropped after TELA_IDLE_SECONDS without work, which is what keeps the DCU free
+between episodes; the next request pays the ~2 min reload.
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import queue
@@ -19,16 +26,17 @@ import traceback
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 OUT = Path(os.environ.get("TELA_OUT", "/mmh3/out/tela"))
 OUT.mkdir(parents=True, exist_ok=True)
+IDLE = float(os.environ.get("TELA_IDLE_SECONDS", "900"))
 
 app = FastAPI(title="tela-rocm", version="0.1.0")
 # the module is imported even when only the API is inspected, so torch/the models load lazily
-_state = {"renderer": None, "lock": threading.Lock()}
+_state = {"renderer": None, "lock": threading.Lock(), "last": time.time()}
 
 
 def get_renderer():
@@ -36,7 +44,25 @@ def get_renderer():
         if _state["renderer"] is None:
             from .render import Renderer
             _state["renderer"] = Renderer()
+        _state["last"] = time.time()
         return _state["renderer"]
+
+
+def unload():
+    """Free the GPU. Only safe when nothing is queued or running."""
+    with _state["lock"]:
+        r, _state["renderer"] = _state["renderer"], None
+    if r is None:
+        return False
+    del r
+    gc.collect()
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+    print("[tela] unloaded (idle)", flush=True)
+    return True
 
 
 class Job:
@@ -66,10 +92,12 @@ class VideoRequest(BaseModel):
 
 
 def worker():
+    import torch
     while True:
         job = QUEUE.get()
         try:
             job.status = "running"
+            _state["last"] = time.time()
             from .render import save_mp4, save_wav
             r = get_renderer()
             d = OUT / job.id
@@ -78,11 +106,18 @@ def worker():
             def progress(i, n, sigma):
                 job.progress = i
                 job.total = n
+                _state["last"] = time.time()
 
+            image = None
+            if job.req.get("image"):
+                import numpy as np
+                from PIL import Image
+                arr = torch.from_numpy(np.asarray(Image.open(job.req["image"]).convert("RGB"))).float()
+                image = arr.permute(2, 0, 1).unsqueeze(0) / 255.0
             px, wave = r.render(job.req["prompt"], job.req.get("width", 512), job.req.get("height", 768),
                                 job.req.get("frames", 124), job.req.get("seed", 0),
                                 job.req.get("steps", 6), audio=job.req.get("audio", True),
-                                progress=progress)
+                                progress=progress, image=image)
             mp4 = d / "video.mp4"
             save_mp4(px.permute(0, 3, 1, 2).cpu(), str(mp4))
             job.files["video"] = f"/v1/videos/{job.id}/video.mp4"
@@ -100,23 +135,62 @@ def worker():
             job.error = f"{type(exc).__name__}: {exc}"
             traceback.print_exc()
         finally:
+            _state["last"] = time.time()
             QUEUE.task_done()
 
 
+def janitor():
+    while True:
+        time.sleep(15)
+        if QUEUE.qsize() or any(j.status in ("queued", "running") for j in JOBS.values()):
+            continue
+        if _state["renderer"] is not None and time.time() - _state["last"] > IDLE:
+            try:
+                unload()
+            except Exception:
+                traceback.print_exc()
+
+
 @app.on_event("startup")
-def start_worker():
+def start_threads():
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=janitor, daemon=True).start()
 
 
 @app.get("/health")
 def health():
     return {"ok": True, "loaded": _state["renderer"] is not None,
+            "idle_seconds": round(time.time() - _state["last"], 1),
             "queued": QUEUE.qsize(), "jobs": len(JOBS)}
+
+
+@app.post("/v1/unload")
+def unload_now():
+    if QUEUE.qsize() or any(j.status in ("queued", "running") for j in JOBS.values()):
+        raise HTTPException(409, "busy")
+    return {"unloaded": unload()}
 
 
 @app.post("/v1/videos")
 def create(req: VideoRequest):
     job = Job(req.model_dump())
+    JOBS[job.id] = job
+    QUEUE.put(job)
+    return {"id": job.id, "status": job.status}
+
+
+@app.post("/v1/videos/i2v")
+def create_i2v(image: UploadFile = File(...), prompt: str = Form(...), width: int = Form(512),
+               height: int = Form(768), frames: int = Form(124), seed: int = Form(0),
+               steps: int = Form(6), audio: bool = Form(True)):
+    """First-frame conditioning: same job model, the PNG is stored beside the job's artefacts."""
+    job_id = uuid.uuid4().hex[:16]
+    d = OUT / job_id
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "condition.png").write_bytes(image.file.read())
+    job = Job({"prompt": prompt, "width": width, "height": height, "frames": frames,
+               "seed": seed, "steps": steps, "audio": audio, "image": str(d / "condition.png")})
+    job.id = job_id
     JOBS[job.id] = job
     QUEUE.put(job)
     return {"id": job.id, "status": job.status}
@@ -143,15 +217,16 @@ def artifact(vid: str, name: str):
 
 @app.delete("/v1/videos/{vid}")
 def delete(vid: str):
-    """Drop the server-side artefacts (the caller may already have downloaded them)."""
+    """Drop the server-side artefacts (the caller may already have downloaded them). Idempotent."""
     import shutil
     job = JOBS.pop(vid, None)
     d = OUT / vid
-    if d.exists():
+    existed = d.exists()
+    if existed:
         shutil.rmtree(d, ignore_errors=True)
-    if job is None:
+    if job is None and not existed:
         raise HTTPException(404, "unknown job")
-    return {"deleted": vid}
+    return {"deleted": vid, "job": job is not None}
 
 
 @app.delete("/v1/videos")

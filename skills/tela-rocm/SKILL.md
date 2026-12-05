@@ -28,13 +28,18 @@ model's `17k+5` grid; `--steps 6` with the shipped turbo LoRA is the intended pa
 tela-rocm serve --port 8032
 curl -s localhost:8032/v1/videos -H 'content-type: application/json' \
      -d '{"prompt":"...","frames":124,"seed":7}'      # -> {"id", "status"}
+curl -s localhost:8032/v1/videos/i2v \
+     -F image=@keyframe.png -F prompt='...' -F frames=141   # first-frame conditioning
 curl -s localhost:8032/v1/videos/<id>                  # progress / files / error
 curl -sO localhost:8032/v1/videos/<id>/video.mp4
 curl -s -X DELETE localhost:8032/v1/videos/<id>        # drop server-side artefacts
+curl -s -X POST localhost:8032/v1/unload               # free the GPU now (409 while busy)
 ```
 
 The first request loads the DiT (~2 min cold); later jobs reuse it. One worker owns the GPU, so
 requests queue. Artefacts are **not** auto-deleted — call DELETE (or run `examples/cleanup.sh`).
+`/health` reports `loaded` and `idle_seconds`; the server self-unloads after `TELA_IDLE_SECONDS`
+(default 900).
 
 ## Measured numbers (1× K100_AI, 42 GB free)
 
@@ -42,6 +47,9 @@ requests queue. Artefacts are **not** auto-deleted — call DELETE (or run `exam
 |---|---:|---:|---:|---:|---:|
 | 512×768 × 39 f, 6 steps | 44 s | 30 s | 9 s | 1.2 s | 21 GB |
 | 512×768 × 124 f, 6 steps | **190 s** | 140 s | 29 s | 1.3 s | 27 GB |
+| 512×768 × 141 f, i2v, HTTP | **375 s** | — | — | — | 27 GB |
+
+The i2v number includes the 128 s cold DiT load and the keyframe encode (~2 s).
 
 Text encode adds ~8 s per prompt (36–99 tokens). Cold model load ≈ 128 s (DiT) + 5 s (TE).
 

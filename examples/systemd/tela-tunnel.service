@@ -1,0 +1,16 @@
+[Unit]
+Description=tela-rocm tunnel: 182 :8032 -> tianjin-ai mmh3 container :8032
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/root
+# -N: no shell, -L: local forward. The far side target is the docker bridge address of the
+# mmh3 container (10.0.2.2) because the container publishes only 8031, not 8032.
+ExecStart=/usr/bin/ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes -L 127.0.0.1:8032:10.0.2.2:8032 tianjin-ai
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

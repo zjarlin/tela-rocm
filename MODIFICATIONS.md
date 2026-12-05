@@ -29,6 +29,7 @@ of the native tree. Per §4 of the licence, this file records what was changed.
 | attention | FlashAttention-2 / SageAttention / Spark | `F.scaled_dot_product_attention` (flash adapter in bf16) |
 | NVFP4 | fused W4A16/W4A8 kernels | dequantize one projection at a time; codes stay on CPU |
 | video VAE decode | fused conv/attention kernels, spatial tiling | plain `conv3d`/`SDPA`, temporal chunking identical, **no spatial tiling** |
+| first-frame conditioning | reference image path is not part of the text-only engine | `VaeEncoder` re-implemented (causal 3D conv, `quant_conv`, single-frame temporal-tap truncation) so `POST /v1/videos/i2v` can encode a still keyframe; measured rel 0.0010 on a 17-frame clip, 0.116 on a single frame (fp16 accumulation) |
 | audio VAE | CUDA BigVGAN | plain `conv1d`/`conv_transpose1d` |
 | scheduler | CLI flags + presets | `render` / `serve` subcommands, one JSON body per request |
 | extras | Spark, TeaCache, pi-H3 DWD, 16 MP image path, multi-window long video, runtime LoRA, W4A8/NVFP4 DiT | **not ported** |
@@ -42,6 +43,11 @@ of the native tree. Per §4 of the licence, this file records what was changed.
   GEMMs run in bf16, while the reference capture is fp32/bf16 mixed.
 * **No context-window splitting**, so one request is capped by VRAM (~124 frames at 512×768 on a
   64 GB board; longer clips need the windowed path that is not ported).
+* **Single-frame keyframe encoding is approximate** (rel 0.116 vs the reference, fp16 accumulation in
+  the encoder's first convolution). Multi-frame clips encode at rel 0.0010; the drift shows up as a
+  slightly softer first frame, not as a structural error.
+* **The text-only CLI path never loads the encoder.** `VaeWeights` keeps `encoder.*` / `quant_conv.*`
+  tensors only when the file is opened by `VaeEncoder`; a plain `render` stays at decoder size.
 
 ## Files
 

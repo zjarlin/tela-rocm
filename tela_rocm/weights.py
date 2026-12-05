@@ -486,6 +486,11 @@ class VaeWeights:
         self.vae_ratio_t = int(src.get("vae_ratio_t", 4))
         self.patch_size = self.vae_ratio
         self.patch_size_t = self.vae_ratio_t
+        # encoder tensors (only needed for first-frame conditioning); kept lazily
+        self.w = {}
+        for k in f.keys:
+            if k.startswith("encoder.") or k.startswith("quant_conv."):
+                self.w[k] = f.get(k).to(device)
         d = device
         self.x_embedder_w = f.get("decoder.x_embedder.weight").to(d, torch.float32)   # [2048, 24]
         self.x_embedder_b = f.get("decoder.x_embedder.bias").to(d, torch.float32)

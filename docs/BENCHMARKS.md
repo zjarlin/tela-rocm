@@ -9,8 +9,13 @@ All numbers are wall-clock, single process, `HIP_VISIBLE_DEVICES=1`, PyTorch 2.9
 |---|---:|---:|---:|---:|---:|---:|
 | 512×768, 39 frames | 6 | 30 s | 9 s | 9 s | 1.2 s | **44 s** |
 | 512×768, 124 frames | 6 | 140 s | 9 s | 29.3 s | 1.3 s | **190.7 s** |
+| 512×768, 141 frames, **i2v** via the HTTP job API | 6 | — | — | — | — | **374.9 s** (incl. 128 s cold DiT load) |
 
-Peak allocated VRAM at 124 frames: 27.1 GB. Load: DiT weights 17.94 GiB int8, 128 s cold
+Peak allocated VRAM at 124 frames: 27.1 GB.
+
+The i2v row is the same pipeline plus `VaeEncoder.encode_clip` on the keyframe (≈2 s) and the
+extra keyframe tokens in the packed sequence. Numbers come from `POST /v1/videos/i2v` over the
+gateway tunnel, not from a bare `render` call, so they include HTTP overhead and PNG decode. Load: DiT weights 17.94 GiB int8, 128 s cold
 (safetensors → transpose → LoRA fold).
 TE: 5 s to first layer, ~8 s/prompt for 36–99 tokens.
 
