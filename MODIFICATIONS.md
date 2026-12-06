@@ -48,6 +48,9 @@ of the native tree. Per §4 of the licence, this file records what was changed.
   slightly softer first frame, not as a structural error.
 * **The text-only CLI path never loads the encoder.** `VaeWeights` keeps `encoder.*` / `quant_conv.*`
   tensors only when the file is opened by `VaeEncoder`; a plain `render` stays at decoder size.
+* **`post_quant_conv` / `quant_conv` run as matmul, not `conv3d`.** Both are 1×1×1 convolutions, i.e. a
+  per-voxel channel mix. On this ROCm build `F.conv3d` with a 1×1×1 kernel silently falls back to a CPU
+  slow path (measurable stall per decode); the matmul form is numerically identical and stays on the DCU.
 
 ## Files
 

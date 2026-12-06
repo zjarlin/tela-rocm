@@ -82,9 +82,14 @@ class VaeDecoder:
     # -- post_quant_conv 1x1x1
 
     def post_quant(self, z: torch.Tensor) -> torch.Tensor:
-        w = self.w.post_quant_w.to(z.dtype)          # [24, 24, 1, 1, 1] or [24, 24]
-        w = w.reshape(24, 24, 1, 1, 1)
-        return F.conv3d(z, w, self.w.post_quant_b.to(z.dtype))
+        # 1x1x1 conv == channel mix; F.conv3d with a 1x1x1 kernel falls back to the CPU
+        # slow path on this ROCm build, so do it as a matmul.
+        w = self.w.post_quant_w.to(device=z.device, dtype=z.dtype).reshape(24, 24)
+        b, c, t, h, wd = z.shape
+        x = z.permute(0, 2, 3, 4, 1).reshape(-1, c)          # [B*T*H*W, 24]
+        y = (x @ w.t()).reshape(b, t, h, wd, -1).permute(0, 4, 1, 2, 3)
+        bias = self.w.post_quant_b.to(device=z.device, dtype=z.dtype).view(1, -1, 1, 1, 1)
+        return y.contiguous() + bias
 
     # -- one decoder pass over a latent clip
 
@@ -346,7 +351,14 @@ class VaeEncoder:
         x = F.silu(self._norm_affine(x, "encoder.norm_out"))
         x = self._conv(x, "encoder.conv_out")
         # the released encoder is double_z (48 channels) and quant_conv is applied to the moments
-        x = self._conv(x, "quant_conv", pad=(0, 0, 0), spatial_pad=(0, 0, 0, 0))
+        # quant_conv is also 1x1x1: matmul, same reason as post_quant
+        qw = self.w.w["quant_conv.weight"].to(device=x.device, dtype=x.dtype).reshape(48, -1)
+        b, c, t, h, wd = x.shape
+        flat = x.permute(0, 2, 3, 4, 1).reshape(-1, c)
+        x = (flat @ qw.t()).reshape(b, t, h, wd, -1).permute(0, 4, 1, 2, 3).contiguous()
+        qb = self.w.w.get("quant_conv.bias")
+        if qb is not None:
+            x = x + qb.to(device=x.device, dtype=x.dtype).view(1, -1, 1, 1, 1)
         x, _ = x.chunk(2, dim=1)
         m = self.w.latents_mean.to(x.device, x.dtype).view(1, -1, 1, 1, 1)
         s = self.w.latents_std.to(x.device, x.dtype).view(1, -1, 1, 1, 1)
