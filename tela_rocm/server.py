@@ -49,15 +49,19 @@ def get_renderer():
 
 
 def unload():
-    """Free the GPU. Only safe when nothing is queued or running."""
+    """Free the GPU. Only safe when nothing is queued or running.
+
+    The flush runs even when there is no renderer: a job that died while loading (OOM,
+    malformed request) leaves its blocks in the caching allocator, and without this the
+    process never gets that VRAM back. ``had_renderer`` is captured before ``del`` because
+    deleting the local name would make the later ``r is None`` read an unbound variable.
+    """
     with _state["lock"]:
         r, _state["renderer"] = _state["renderer"], None
-    if r is not None:
+    had_renderer = r is not None
+    if had_renderer:
         del r
     gc.collect()
-    # empty_cache must also run when the renderer is already gone: a job that died while
-    # loading (OOM, bad request) leaves its blocks in the allocator cache, and without this
-    # flush the process never gets that VRAM back.
     try:
         import torch
         torch.cuda.empty_cache()
@@ -65,11 +69,9 @@ def unload():
             torch.cuda.ipc_collect()
     except Exception:
         pass
-    if r is None:
-        print("[tela] cache flushed (no renderer)", flush=True)
-        return False
-    print("[tela] unloaded (idle)", flush=True)
-    return True
+    print("[tela] unloaded (idle)" if had_renderer else "[tela] cache flushed (no renderer)",
+          flush=True)
+    return had_renderer
 
 
 class Job:
@@ -141,6 +143,15 @@ def worker():
             job.status = "error"
             job.error = f"{type(exc).__name__}: {exc}"
             traceback.print_exc()
+            # A failed render can leave a partially built graph, the keyframe encoder's
+            # weights and a fragmented allocator behind. Dropping only the job is not
+            # enough: on this board a single OOM used to strand ~10 GiB, so every later
+            # job died too. Drop the renderer and flush the cache so the next request
+            # starts from a clean board (it pays the ~2 min reload, nothing more).
+            try:
+                unload()
+            except Exception:
+                traceback.print_exc()
         finally:
             _state["last"] = time.time()
             QUEUE.task_done()

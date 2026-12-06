@@ -56,11 +56,31 @@ of the native tree. Per §4 of the licence, this file records what was changed.
   and matches ComfyUI's production decode at **PSNR 61.19 dB** (mean |Δ| 0.0006). Lesson: a
   golden-tensor check on a single 5-token clip also has the grid, so it cannot catch this; only
   the tiled path differs.
-* **`unload()` always flushes the allocator cache.** A job that raises while the DiT is
-  still loading (OOM, malformed request) never reaches the `del renderer` branch, so the
-  half-loaded blocks stayed in the caching allocator and every subsequent render failed with
-  `HIP out of memory` until the service was restarted. The idle janitor and `POST /v1/unload`
-  now call `torch.cuda.empty_cache()` even when `renderer is None`.
+* **`unload()` always flushes the allocator cache, and never reads a deleted local.** A job that
+  raises while the DiT is still loading (OOM, malformed request) never reaches the
+  `del renderer` branch, so the half-loaded blocks stayed in the caching allocator and every
+  subsequent render failed with `HIP out of memory` until the service was restarted. The idle
+  janitor and `POST /v1/unload` now call `torch.cuda.empty_cache()` even when `renderer is None`.
+  A first attempt at that fix captured `r`, `del`-ed it, then tested `r is None`, which raised
+  `UnboundLocalError` (HTTP 500) on exactly the path it was meant to repair; the flag is now
+  captured before the delete (`tests/test_server_unload.py` pins both branches).
+* **A failed job drops the renderer and flushes the allocator.** Recording `job.status = error`
+  and moving on is not enough on this board. Measured clean-board peaks at 512×768 with the
+  6-step turbo LoRA and ≤40 tokens of prompt: 124 f → 27.0 GiB allocated / 32.2 reserved;
+  260 f → 34.2 / 41.2; 311 f → 36.8 / 42.1 against ~41 GiB free on device 0. A transient failure
+  (or a second consumer on the board) therefore leaves the *next* job to OOM at whatever
+  allocation it reaches first, and that cascades: the run that produced this entry stranded
+  10.29 GiB in `kfd`, and `POST /v1/unload` reported `unloaded: true` while the process still
+  held it — `empty_cache()` does not give that allocation back on ROCm 6.3/gfx928. The worker's
+  exception path now calls `unload()`, so the next request reloads the DiT (~2 min) instead of
+  inheriting the poisoned allocator; when a job dies hard, a `systemctl restart tela-rocm` is
+  still the only way to recover the 10.29 GiB (see the troubleshooting note in the README).
+* **The int8 output rescale reuses one fp32 buffer.** `acc.float() * scale * w_scale` materialised a
+  fresh `[M, N]` fp32 temporary per multiply, i.e. three live copies at peak. At 311 frames
+  (M ≈ 23k, N = 10752) that was ~3 GB and was what pushed a 512×768 long shot into
+  `HIP out of memory` with only 2.91 GiB free. The in-place form
+  (`y = acc.float(); y *= scale; y *= w_scale`) was verified bit-identical on the DCU for both
+  fp32 and the final bf16 cast. Numerics are unchanged; only the peak allocation is.
 * **`post_quant_conv` / `quant_conv` run as matmul, not `conv3d`.** Both are 1×1×1 convolutions, i.e. a
   per-voxel channel mix. On this ROCm build `F.conv3d` with a 1×1×1 kernel silently falls back to a CPU
   slow path (measurable stall per decode); the matmul form is numerically identical and stays on the DCU.

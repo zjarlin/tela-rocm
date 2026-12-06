@@ -161,7 +161,13 @@ def int8_linear(x: torch.Tensor, lin: Int8ConvRotLinear, out_dtype=torch.bfloat1
         acc = torch._int_mm(q, lin.kn)                      # [M, N] int32
         if pad:
             acc = acc[:m]
-        y = acc.float() * scale * lin.scale.view(1, -1)      # [M, N] f32
+        # Rescale in one fp32 buffer instead of letting the expression allocate a fresh
+        # [M, N] temporary per multiply. At 311 frames (M ~ 23k, N 10752) the original
+        # held three of them at once (~3 GB) and OOMed on a 64 GB board; the in-place
+        # form is bit-identical (verified on the DCU: fp32 and bf16 both exact).
+        y = acc.float()
+        y *= scale                                           # [M, 1] broadcast
+        y *= lin.scale.view(1, -1)                           # [1, N] broadcast
         y = y.to(out_dtype)
     if lin.bias is not None:
         y = y + lin.bias.to(out_dtype)

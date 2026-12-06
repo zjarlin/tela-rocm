@@ -84,6 +84,21 @@ DELETE route (or run the cleanup cron in `examples/`) if you hand the bytes to a
 `TELA_IDLE_SECONDS` (default 900) unloads the models after that long without work, so the board goes
 back to ~0 GB between batches; the next request pays the ~2 min reload.
 
+**If a job dies hard, restart the service.** After an OOM (or any failure that unwinds mid-forward)
+on this ROCm build the process can keep ~10.3 GiB in `kfd` even though `torch.cuda.memory_allocated()`
+reads 0 and `POST /v1/unload` answers `unloaded: true`: `empty_cache()` does not return that block.
+Every later render then OOMs at the first allocation it reaches. `systemctl restart tela-rocm` is the
+only reliable recovery; verify with `free` before the next batch:
+
+```bash
+docker exec -i mmh3 env HIP_VISIBLE_DEVICES=0 python -c \
+  'import torch; f,t=torch.cuda.mem_get_info(); print(f/2**30, t/2**30)'
+# ~41 GiB free of 64 GiB on this board, with vLLM + ComfyUI + TTS sharing the device
+```
+
+A failing job already drops the renderer and flushes (see `MODIFICATIONS.md`), so the next request
+usually recovers on its own; the restart is for the case where the 10.3 GiB is already stuck.
+
 ### Running it as a service
 
 `examples/systemd/` has two units that were used in production:
