@@ -253,10 +253,21 @@ def unload_now():
 
 
 def submit(job_id: str, body: dict, blob: bytes = b""):
-    """Attach to a known job, revive a finished one from disk, or queue a new render."""
+    """Attach to a known job, revive a finished one from disk, or queue a new render.
+
+    A job that ended in ``error`` is *re-queued* rather than attached to: its id is a pure
+    function of the request, so attaching would pin every retry to the old failure for the
+    life of the process (only a restart cleared it). That made "retry the shot" impossible
+    on the caller side, which is the whole point of content-addressed ids.
+    """
     job = JOBS.get(job_id)
-    if job is not None:
+    if job is not None and job.status != "error":
         return {"id": job_id, "status": job.status, "attached": True}
+    if job is not None:
+        job.status, job.error, job.progress, job.files = "queued", None, 0, {}
+        job.total, job.t0 = int(job.req.get("steps", 6)), time.time()
+        QUEUE.put(job)
+        return {"id": job_id, "status": "queued", "retried": True}
     done = job_from_disk(job_id)
     if done is not None:
         JOBS[job_id] = done

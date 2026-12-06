@@ -132,6 +132,24 @@ class ResumeTest(unittest.TestCase):
         self.assertTrue(again.get("attached"))
         self.assertEqual(self.server.QUEUE.qsize(), 1, "must not duplicate a queued job")
 
+    def test_an_errored_job_is_retried_not_attached(self):
+        """The id is a function of the request, so attaching to an errored job would pin every
+        retry to that failure until the process restarts. Retry must re-queue it."""
+        body = {"prompt": "snow", "frames": 124}
+        vid = self.server.content_id(body, b"")
+        first = self.server.submit(vid, body)
+        self.assertEqual(first["status"], "queued")
+        job = self.server.JOBS[vid]
+        while not self.server.QUEUE.empty():
+            self.server.QUEUE.get_nowait()
+        job.status, job.error = "error", "OOM"
+
+        again = self.server.submit(vid, body)
+        self.assertEqual(again["status"], "queued")
+        self.assertTrue(again.get("retried"))
+        self.assertIsNone(job.error)
+        self.assertEqual(self.server.QUEUE.qsize(), 1, "the retry must be queued again")
+
     def test_a_video_without_meta_is_not_a_finished_job(self):
         """A crash mid-write leaves video.mp4; meta.json is written last and is the marker."""
         vid = "deadbeefdeadbeef"
