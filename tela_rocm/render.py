@@ -194,7 +194,7 @@ class Renderer:
         return z
 
     def render(self, prompt: str, width=512, height=768, frames=124, seed=0, steps=6,
-               audio=True, progress=None, text_states=None, image=None):
+               audio=True, progress=None, text_states=None, image=None, latent_out=None):
         frames = align_frames(frames)
         lt = video_latent_t(frames)
         at = round(frames / FPS * AUDIO_LATENT_FPS)
@@ -232,6 +232,12 @@ class Renderer:
                     progress(i, n, sigma)
 
             x_v, x_a = res_multistep(step, x_v, x_a, sigmas, progress=cb)
+
+        if latent_out:
+            torch.save({"x_v": x_v.detach().float().cpu(), "x_a": x_a.detach().float().cpu(),
+                        "width": width, "height": height, "frames": frames, "seed": seed,
+                        "steps": steps, "prompt": prompt}, latent_out)
+            self._log(f"latent saved to {latent_out}")
 
         t0 = time.time()
         vw = VaeWeights(VAE, device=self.device)
