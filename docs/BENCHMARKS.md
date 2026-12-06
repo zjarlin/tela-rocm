@@ -10,6 +10,7 @@ All numbers are wall-clock, single process, `HIP_VISIBLE_DEVICES=1`, PyTorch 2.9
 | 512×768, 39 frames | 6 | 30 s | 9 s | 13 s (tiled) | 1.2 s | **48 s** |
 | 512×768, 124 frames | 6 | 140 s | 9 s | 29.3 s | 1.3 s | **190.7 s** |
 | 512×768, 141 frames, **i2v** via the HTTP job API | 6 | — | — | — | — | **374.9 s** (incl. 128 s cold DiT load) |
+| 512×768, 124 frames, **i2v** through the novel-video gateway after `POST /v1/unload` | 6 | — | — | — | — | **359.1 s** (full reload; 0 repeated frame hashes, mean frame delta 3.31) |
 
 Peak allocated VRAM at 124 frames: 27.1 GB.
 
