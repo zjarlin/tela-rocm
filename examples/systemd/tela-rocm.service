@@ -6,10 +6,16 @@ Requires=docker.service
 [Service]
 Type=simple
 Environment=HOME=/root
+# `docker exec` is only a client: stopping the unit kills the client, not the uvicorn inside the
+# container. Without these two hooks a stop() leaves an orphan holding :8032 and every restart
+# fails with "address already in use" until someone kills it by hand.
+ExecStartPre=-/usr/bin/docker exec mmh3 bash -lc 'pkill -f "python -m uvicorn tela_rocm" || true'
 ExecStart=/usr/bin/docker exec -i mmh3 bash -lc 'cd /mmh3/user/tela_rocm && HIP_VISIBLE_DEVICES=1 exec python -m uvicorn tela_rocm.server:app --host 0.0.0.0 --port 8032'
+ExecStop=/usr/bin/docker exec mmh3 bash -lc 'pkill -f "python -m uvicorn tela_rocm" || true'
 Restart=always
 RestartSec=15
 TimeoutStopSec=30
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target
