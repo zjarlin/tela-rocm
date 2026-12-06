@@ -33,8 +33,9 @@ of the native tree. Per §4 of the licence, this file records what was changed.
 | audio VAE | CUDA BigVGAN | plain `conv1d`/`conv_transpose1d` |
 | scheduler | CLI flags + presets | `render` / `serve` subcommands, one JSON body per request |
 | job API | upstream ships a CLI (`render`), no server | `serve` adds a small FastAPI job API: `POST /v1/videos` / `/v1/videos/i2v`, `GET/DELETE /v1/videos/{id}`, `POST /v1/unload` |
-| job identity | n/a | ids are content hashes, so both POSTs are idempotent (`cached`/`attached`); `meta.json` is the completion marker and a restart rebuilds finished jobs from disk; `render_tag`/`TELA_RECIPE` feed the hash |
+| job identity | n/a | ids are content hashes, so both POSTs are idempotent (`cached`/`attached`); an id that ended in `error` is re-queued (`retried`) instead of attached to, because the id is a pure function of the request and attaching would pin every retry to the old failure until the process restarts; `meta.json` is the completion marker and a restart rebuilds finished jobs from disk; `render_tag`/`TELA_RECIPE` feed the hash |
 | unload / failure | n/a | `unload()` flushes the allocator even when no renderer is loaded; a failed job drops the renderer and flushes, so one OOM no longer poisons the board |
+| health | n/a | `GET /health` reports `busy` (`queued>0 or running>0`) and `running` beside the existing counters, so an outer supervisor can stop the container only when there is genuinely no work instead of inferring idleness from request recency |
 | extras | Spark, TeaCache, pi-H3 DWD, 16 MP image path, multi-window long video, runtime LoRA, W4A8/NVFP4 DiT | **not ported** |
 
 ## Known deviations
