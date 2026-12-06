@@ -97,6 +97,11 @@ At 311 frames (~35 min) this is the difference between a typo in a client and a 
 `TELA_IDLE_SECONDS` (default 900) unloads the models after that long without work, so the board goes
 back to ~0 GB between batches; the next request pays the ~2 min reload.
 
+`GET /health` also reports `busy` (`queued>0 or running>0`) and `running`. An outer supervisor that
+stops the container when it looks idle **must** consult `busy`, not request recency: a render emits
+no responses for minutes at a time, so silence is not idleness. (`mmh3d` on this host does exactly
+that, and stopped the container mid-shot before this field existed.)
+
 **If a job dies hard, restart the service.** After an OOM (or any failure that unwinds mid-forward)
 on this ROCm build the process can keep ~10.3 GiB in `kfd` even though `torch.cuda.memory_allocated()`
 reads 0 and `POST /v1/unload` answers `unloaded: true`: `empty_cache()` does not return that block.

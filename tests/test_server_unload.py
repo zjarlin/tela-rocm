@@ -180,3 +180,50 @@ class WorkerFailureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HealthBusyTest(unittest.TestCase):
+    """The outer supervisor (mmh3d) decides whether to stop this container from /health.
+
+    A long render emits no HTTP responses for minutes at a time; if /health did not say
+    "busy" the supervisor would treat the silence as idleness and stop the container in
+    the middle of a 35-minute shot.
+    """
+
+    def setUp(self):
+        import tela_rocm.server as s
+        self.s = s
+        self.saved = dict(self.s.JOBS), self.s.QUEUE
+        self.s.JOBS = {}
+        from queue import Queue
+        self.s.QUEUE = Queue()
+
+    def tearDown(self):
+        self.s.JOBS, self.s.QUEUE = self.saved
+
+    def _job(self, status):
+        from types import SimpleNamespace
+        return SimpleNamespace(status=status, id='x', req={}, total=1)
+
+    def test_idle_reports_not_busy(self):
+        h = self.s.health()
+        self.assertFalse(h['busy'])
+        self.assertEqual(h['running'], 0)
+
+    def test_running_job_reports_busy(self):
+        self.s.JOBS['a'] = self._job('running')
+        h = self.s.health()
+        self.assertTrue(h['busy'])
+        self.assertEqual(h['running'], 1)
+
+    def test_queued_job_reports_busy(self):
+        self.s.QUEUE.put(self._job('queued'))
+        h = self.s.health()
+        self.assertTrue(h['busy'])
+        self.assertEqual(h['queued'], 1)
+
+    def test_finished_job_is_not_busy(self):
+        self.s.JOBS['a'] = self._job('done')
+        h = self.s.health()
+        self.assertFalse(h['busy'])
+        self.assertEqual(h['jobs'], 1)

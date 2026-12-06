@@ -240,9 +240,15 @@ def start_threads():
 
 @app.get("/health")
 def health():
+    # ``busy`` is what an outer supervisor needs: a render can run for 35 minutes with no
+    # HTTP traffic at all (the caller only polls every 5 s, and those polls die with the
+    # tunnel), so "no recent request" must never be mistaken for "no work". mmh3d used to
+    # stop this container on a 20-minute idle timer while a shot was still decoding.
+    running = sum(1 for j in JOBS.values() if j.status == "running")
     return {"ok": True, "loaded": _state["renderer"] is not None,
             "idle_seconds": round(time.time() - _state["last"], 1),
-            "queued": QUEUE.qsize(), "jobs": len(JOBS)}
+            "queued": QUEUE.qsize(), "running": running,
+            "busy": bool(QUEUE.qsize() or running), "jobs": len(JOBS)}
 
 
 @app.post("/v1/unload")
