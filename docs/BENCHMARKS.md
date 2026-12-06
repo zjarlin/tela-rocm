@@ -43,8 +43,11 @@ TE: 5 s to first layer, ~8 s/prompt for 36–99 tokens.
 
 | comparison | result |
 |---|---|
-| tela `decode_latent_tiled` vs ComfyUI `MiniMaxH3VideoVAE.decode`, same latents | **PSNR 61.19 dB**, mean abs diff 0.00057, max 0.065 |
-| full-frame decode (no spatial tiling) vs tiled | 16 px grid energy 2.25/3.01 → 1.21/1.17 |
+| tela `decode_latent_tiled` vs ComfyUI `MiniMaxH3VideoVAE.decode`, same 39-frame latents | **PSNR 61.19 dB**, mean abs diff 0.00057, max 0.065 |
+| same, real 124-frame episode latents | **PSNR 60.39 dB**, mean abs diff 0.00060, max 0.065 |
+| full-frame decode (no spatial tiling) vs tiled, 39 frames | 16 px grid energy 2.25/3.01 → 1.21/1.17 |
 | decode wall clock, 39 frames 512×768 | 13.0 s tiled (vs 9 s untiled) |
+| decode wall clock, 124 frames 512×768 | **32.8 s** tiled (ComfyUI same latents: 75.8 s) |
+| 124-frame residual grid metric (16 px phase, smooth-trend removed) | tela 2.53/7.42 vs ComfyUI 2.50/7.40 — identical, i.e. scene texture not an artefact |
 
 The tiled path costs ~4 s per clip at this size and is what removes the grid.
