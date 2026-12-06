@@ -3,6 +3,12 @@
   POST /v1/videos        {"prompt": ..., "width":512, "height":768, "frames":124, "seed":0, "steps":6}
                          -> {"id": "...", "status": "queued"}
   POST /v1/videos/i2v    multipart: image=<png>, prompt=..., width/height/frames/seed/steps
+
+Both POSTs are content-addressed and therefore idempotent: the id is a hash of the request
+(plus the conditioning image, plus ``render_tag``). Re-posting a request whose artefacts are
+already on disk returns ``done`` immediately instead of re-rendering; re-posting one that is
+still queued or running attaches to it instead of duplicating it. A gateway restart, or a
+retry after a dropped connection, therefore costs no GPU time.
   GET  /v1/videos/{id}   -> {"id", "status", "progress", "files": {...}, "error": ...}
   GET  /v1/videos/{id}/video.mp4|audio.wav|meta.json
   DELETE /v1/videos/{id} drop the server-side artefacts
@@ -17,6 +23,7 @@ between episodes; the next request pays the ~2 min reload.
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import queue
@@ -33,10 +40,15 @@ from pydantic import BaseModel
 OUT = Path(os.environ.get("TELA_OUT", "/mmh3/out/tela"))
 OUT.mkdir(parents=True, exist_ok=True)
 IDLE = float(os.environ.get("TELA_IDLE_SECONDS", "900"))
+# Bump when a change in the decode/sampler path means the same request would produce a
+# different clip; it participates in the content id so stale artefacts cannot be reused.
+RECIPE = os.environ.get("TELA_RECIPE", "")
 
 app = FastAPI(title="tela-rocm", version="0.1.0")
 # the module is imported even when only the API is inspected, so torch/the models load lazily
 _state = {"renderer": None, "lock": threading.Lock(), "last": time.time()}
+# Guards the check-then-queue sequence in the create endpoints (they run in a threadpool).
+_submit = threading.Lock()
 
 
 def get_renderer():
@@ -72,6 +84,52 @@ def unload():
     print("[tela] unloaded (idle)" if had_renderer else "[tela] cache flushed (no renderer)",
           flush=True)
     return had_renderer
+
+
+def content_id(req: dict, blob: bytes, render_tag: str = "") -> str:
+    """Address a job by what it renders, not by when it was asked for.
+
+    A 311-frame shot takes ~35 min on this board, so a retry that silently starts over is the
+    most expensive failure mode the gateway has. Hashing the request and the conditioning
+    image makes the retry a no-op when the artefacts already exist.
+    """
+    h = hashlib.sha256()
+    h.update(json.dumps({"req": req, "render_tag": render_tag, "recipe": RECIPE},
+                        ensure_ascii=False, sort_keys=True).encode())
+    h.update(b"\0")
+    h.update(hashlib.sha256(blob).digest())
+    return h.hexdigest()[:16]
+
+
+def artifacts(vid: str) -> dict:
+    d = OUT / vid
+    files = {}
+    for name, key in (("video.mp4", "video"), ("audio.wav", "audio"), ("meta.json", "meta")):
+        if (d / name).exists():
+            files[key] = f"/v1/videos/{vid}/{name}"
+    return files
+
+
+def job_from_disk(vid: str):
+    """Rebuild a finished job after a restart: the artefacts outlive the process.
+
+    ``meta.json`` is the completion marker because the worker writes it last; a crash
+    mid-write leaves a video.mp4 that must not be mistaken for a finished render.
+    """
+    d = OUT / vid
+    if not vid or "/" in vid or not (d / "meta.json").exists():
+        return None
+    req = {}
+    try:
+        req = json.loads((d / "meta.json").read_text()).get("request", {})
+    except Exception:
+        pass
+    job = Job(req)
+    job.id = vid
+    job.status = "done"
+    job.progress = job.total
+    job.files = artifacts(vid)
+    return job
 
 
 class Job:
@@ -127,12 +185,14 @@ def worker():
                                 job.req.get("frames", 124), job.req.get("seed", 0),
                                 job.req.get("steps", 6), audio=job.req.get("audio", True),
                                 progress=progress, image=image)
-            mp4 = d / "video.mp4"
-            save_mp4(px.permute(0, 3, 1, 2).cpu(), str(mp4))
+            mp4, tmp_mp4 = d / "video.mp4", d / "video.mp4.part"
+            save_mp4(px.permute(0, 3, 1, 2).cpu(), str(tmp_mp4))
+            tmp_mp4.replace(mp4)
             job.files["video"] = f"/v1/videos/{job.id}/video.mp4"
             if wave is not None:
-                wav = d / "audio.wav"
-                save_wav(wave, str(wav))
+                wav, tmp_wav = d / "audio.wav", d / "audio.wav.part"
+                save_wav(wave, str(tmp_wav))
+                tmp_wav.replace(wav)
                 job.files["audio"] = f"/v1/videos/{job.id}/audio.wav"
             job.files["meta"] = f"/v1/videos/{job.id}/meta.json"
             (d / "meta.json").write_text(json.dumps({
@@ -189,34 +249,52 @@ def unload_now():
     return {"unloaded": unload()}
 
 
-@app.post("/v1/videos")
-def create(req: VideoRequest):
-    job = Job(req.model_dump())
-    JOBS[job.id] = job
-    QUEUE.put(job)
-    return {"id": job.id, "status": job.status}
-
-
-@app.post("/v1/videos/i2v")
-def create_i2v(image: UploadFile = File(...), prompt: str = Form(...), width: int = Form(512),
-               height: int = Form(768), frames: int = Form(124), seed: int = Form(0),
-               steps: int = Form(6), audio: bool = Form(True)):
-    """First-frame conditioning: same job model, the PNG is stored beside the job's artefacts."""
-    job_id = uuid.uuid4().hex[:16]
-    d = OUT / job_id
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "condition.png").write_bytes(image.file.read())
-    job = Job({"prompt": prompt, "width": width, "height": height, "frames": frames,
-               "seed": seed, "steps": steps, "audio": audio, "image": str(d / "condition.png")})
+def submit(job_id: str, body: dict, blob: bytes = b""):
+    """Attach to a known job, revive a finished one from disk, or queue a new render."""
+    job = JOBS.get(job_id)
+    if job is not None:
+        return {"id": job_id, "status": job.status, "attached": True}
+    done = job_from_disk(job_id)
+    if done is not None:
+        JOBS[job_id] = done
+        return {"id": job_id, "status": done.status, "cached": True}
+    if blob:
+        d = OUT / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "condition.png").write_bytes(blob)
+        body = dict(body, image=str(d / "condition.png"))
+    job = Job(body)
     job.id = job_id
     JOBS[job.id] = job
     QUEUE.put(job)
     return {"id": job.id, "status": job.status}
 
 
+@app.post("/v1/videos")
+def create(req: VideoRequest, render_tag: str = ""):  # query param, not a form field
+    body = req.model_dump()
+    job_id = content_id(body, b"", render_tag)
+    with _submit:
+        return submit(job_id, body)
+
+
+@app.post("/v1/videos/i2v")
+def create_i2v(image: UploadFile = File(...), prompt: str = Form(...), width: int = Form(512),
+               height: int = Form(768), frames: int = Form(124), seed: int = Form(0),
+               steps: int = Form(6), audio: bool = Form(True), render_tag: str = Form("")):
+    """First-frame conditioning: same job model, the PNG is stored beside the job's artefacts."""
+    blob = image.file.read()
+    body = {"prompt": prompt, "width": width, "height": height, "frames": frames,
+            "seed": seed, "steps": steps, "audio": audio}
+    job_id = content_id(body, blob, render_tag)
+    with _submit:
+        return submit(job_id, dict(body, render_tag=render_tag), blob)
+
+
 @app.get("/v1/videos/{vid}")
 def status(vid: str):
-    job = JOBS.get(vid)
+    # The artefacts are the durable record; JOBS is just the in-process view of them.
+    job = JOBS.get(vid) or job_from_disk(vid)
     if job is None:
         raise HTTPException(404, "unknown job")
     return {"id": job.id, "status": job.status, "progress": job.progress, "total": job.total,

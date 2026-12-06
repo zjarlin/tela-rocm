@@ -81,6 +81,19 @@ One worker thread owns the GPU, so requests queue; `DELETE /v1/videos` wipes eve
 live under `$TELA_OUT` (default `/mmh3/out/tela`) and are **not** deleted automatically — call the
 DELETE route (or run the cleanup cron in `examples/`) if you hand the bytes to a client.
 
+**Both POSTs are idempotent and content-addressed.** The job id is a hash of the request (plus the
+conditioning PNG for i2v, plus `render_tag`/`TELA_RECIPE`), so:
+
+* re-posting a request whose artefacts are on disk answers `{"status":"done","cached":true}`
+  immediately — no GPU time;
+* re-posting a request that is still queued or running answers `{"attached":true}` and attaches to
+  the existing job instead of queueing a duplicate;
+* a `GET /v1/videos/<id>` after a server restart rebuilds the job from `meta.json` (written last,
+  so a half-written `video.mp4` is never mistaken for a finished render).
+
+At 311 frames (~35 min) this is the difference between a typo in a client and a lost batch. Pass
+`render_tag` (form field for i2v) whenever the decode path changes, so old clips cannot be reused.
+
 `TELA_IDLE_SECONDS` (default 900) unloads the models after that long without work, so the board goes
 back to ~0 GB between batches; the next request pays the ~2 min reload.
 

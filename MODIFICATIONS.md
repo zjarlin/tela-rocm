@@ -32,6 +32,9 @@ of the native tree. Per §4 of the licence, this file records what was changed.
 | first-frame conditioning | reference image path is not part of the text-only engine | `VaeEncoder` re-implemented (causal 3D conv, `quant_conv`, single-frame temporal-tap truncation) so `POST /v1/videos/i2v` can encode a still keyframe; measured rel 0.0010 on a 17-frame clip, 0.116 on a single frame (fp16 accumulation) |
 | audio VAE | CUDA BigVGAN | plain `conv1d`/`conv_transpose1d` |
 | scheduler | CLI flags + presets | `render` / `serve` subcommands, one JSON body per request |
+| job API | upstream ships a CLI (`render`), no server | `serve` adds a small FastAPI job API: `POST /v1/videos` / `/v1/videos/i2v`, `GET/DELETE /v1/videos/{id}`, `POST /v1/unload` |
+| job identity | n/a | ids are content hashes, so both POSTs are idempotent (`cached`/`attached`); `meta.json` is the completion marker and a restart rebuilds finished jobs from disk; `render_tag`/`TELA_RECIPE` feed the hash |
+| unload / failure | n/a | `unload()` flushes the allocator even when no renderer is loaded; a failed job drops the renderer and flushes, so one OOM no longer poisons the board |
 | extras | Spark, TeaCache, pi-H3 DWD, 16 MP image path, multi-window long video, runtime LoRA, W4A8/NVFP4 DiT | **not ported** |
 
 ## Known deviations
