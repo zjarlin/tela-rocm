@@ -56,6 +56,11 @@ of the native tree. Per §4 of the licence, this file records what was changed.
   and matches ComfyUI's production decode at **PSNR 61.19 dB** (mean |Δ| 0.0006). Lesson: a
   golden-tensor check on a single 5-token clip also has the grid, so it cannot catch this; only
   the tiled path differs.
+* **`unload()` always flushes the allocator cache.** A job that raises while the DiT is
+  still loading (OOM, malformed request) never reaches the `del renderer` branch, so the
+  half-loaded blocks stayed in the caching allocator and every subsequent render failed with
+  `HIP out of memory` until the service was restarted. The idle janitor and `POST /v1/unload`
+  now call `torch.cuda.empty_cache()` even when `renderer is None`.
 * **`post_quant_conv` / `quant_conv` run as matmul, not `conv3d`.** Both are 1×1×1 convolutions, i.e. a
   per-voxel channel mix. On this ROCm build `F.conv3d` with a 1×1×1 kernel silently falls back to a CPU
   slow path (measurable stall per decode); the matmul form is numerically identical and stays on the DCU.

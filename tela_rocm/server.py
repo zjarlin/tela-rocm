@@ -52,15 +52,22 @@ def unload():
     """Free the GPU. Only safe when nothing is queued or running."""
     with _state["lock"]:
         r, _state["renderer"] = _state["renderer"], None
-    if r is None:
-        return False
-    del r
+    if r is not None:
+        del r
     gc.collect()
+    # empty_cache must also run when the renderer is already gone: a job that died while
+    # loading (OOM, bad request) leaves its blocks in the allocator cache, and without this
+    # flush the process never gets that VRAM back.
     try:
         import torch
         torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            torch.cuda.ipc_collect()
     except Exception:
         pass
+    if r is None:
+        print("[tela] cache flushed (no renderer)", flush=True)
+        return False
     print("[tela] unloaded (idle)", flush=True)
     return True
 

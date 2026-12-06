@@ -51,3 +51,27 @@ TE: 5 s to first layer, ~8 s/prompt for 36–99 tokens.
 | 124-frame residual grid metric (16 px phase, smooth-trend removed) | tela 2.53/7.42 vs ComfyUI 2.50/7.40 — identical, i.e. scene texture not an artefact |
 
 The tiled path costs ~4 s per clip at this size and is what removes the grid.
+
+## Why an episode can look "frozen" (2026-12-06 investigation)
+
+Two separate causes, both now fixed or ruled out with measurements:
+
+1. **A job that dies while loading leaks VRAM.** `POST /v1/unload` used to `return False` before
+   `torch.cuda.empty_cache()` when no renderer was loaded, so a request that OOMed halfway through
+   `DitWeights` left ~20 GiB stuck in the allocator cache and every later render died with
+   `HIP out of memory` at 10.29 GiB resident. `unload()` now always flushes the cache (and calls
+   `ipc_collect`), so `unload` on an idle server returns free VRAM to 42.7 GiB on this board.
+2. **The 16 px grid is gone, and the grid was what made motion read as "stuck".** Decoded through
+   the spatial-tiled path the per-frame delta is continuous; the old untiled decode produced the
+   blocky frame that the eye reads as a frozen still.
+
+Measured on the same keyframe + gateway prompt (`subtle natural motion, ...`), 124 frames, seed 4242:
+
+| steps | exact duplicate frames | near duplicates (<1.5/255) | mean |frame delta| |
+|---:|---:|---:|---:|
+| 4 | 0 | 0 | 4.83 |
+| 6 | 0 | 0 | 5.26 |
+
+So step count is **not** the cause. For reference, an episode produced before the tiling fix shows
+19 exact duplicates and 71 near duplicates in 238 frames (30%), with a clear ~17-frame cadence —
+that is the old decode, not the current code.
