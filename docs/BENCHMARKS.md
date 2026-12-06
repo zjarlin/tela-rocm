@@ -72,6 +72,10 @@ Measured on the same keyframe + gateway prompt (`subtle natural motion, ...`), 1
 | 4 | 0 | 0 | 4.83 |
 | 6 | 0 | 0 | 5.26 |
 
-So step count is **not** the cause. For reference, an episode produced before the tiling fix shows
-19 exact duplicates and 71 near duplicates in 238 frames (30%), with a clear ~17-frame cadence —
-that is the old decode, not the current code.
+So step count is **not** the cause. For reference, an episode produced before the tiling fix
+(`/tmp/ep880.mp4`, 238 frames) measures: 0 pixel-identical consecutive pairs, 75 pairs below the
+1.5/255 near-duplicate threshold (31%), 54 repeated frame hashes anywhere in the file, 22% of
+intervals stalling under half the median delta, and a 0.65 autocorrelation at lag 17 — that is the
+old decode, not the current code. A 124-frame i2v with the current code (same prompt family, seed
+4242) has 0 repeated hashes, 5% stalled intervals, and a 0.83 lag-17 autocorrelation, i.e. the
+motion is continuous but the model's own output is periodic at 17 frames (one VAE temporal chunk).
