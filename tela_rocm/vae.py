@@ -135,6 +135,79 @@ class VaeDecoder:
         x = x + blk["scale2"].to(x.dtype) * ff
         return x
 
+    # -- spatial tiling (mirrors comfy MiniMaxH3VideoVAE.split_tiles / tiled_decode)
+
+    def _split_tiles(self, input_len: int):
+        """Pixel-space tile starts/lengths/overlaps; a lone tile means no tiling is needed."""
+        tile_size, overlap_min = 256, 64
+        if tile_size >= input_len:
+            return [0], [input_len], []
+        n = math.ceil(input_len / tile_size)
+        while True:
+            overlaps = [overlap_min] * (n - 1)
+            remaining = tile_size * n - sum(overlaps) - input_len
+            if remaining < 0:
+                n += 1
+            else:
+                break
+        for i in range(remaining // self.vae_ratio):
+            overlaps[i % (n - 1)] += self.vae_ratio
+        starts = [0]
+        for i in range(n - 1):
+            starts.append(starts[-1] + tile_size - overlaps[i])
+        return starts, [tile_size] * n, overlaps
+
+    def decode_latent_tiled(self, z: torch.Tensor) -> torch.Tensor:
+        """Tile the decoder over 256px windows and blend seams, like the reference.
+
+        The ViT decoder emits a per-16px-patch pattern when it sees the whole frame at once; the
+        reference hides it by decoding 256px windows (16x16 latent) and cross-fading 64px
+        overlaps. Output is raw (pixel-normalized), same contract as decode_latent.
+        """
+        h_px, w_px = z.shape[-2] * self.vae_ratio, z.shape[-1] * self.vae_ratio
+        y_idx, y_len, y_overlap = self._split_tiles(h_px)
+        x_idx, x_len, x_overlap = self._split_tiles(w_px)
+        if len(y_idx) == 1 and len(x_idx) == 1:
+            return self.decode_latent(z)
+
+        canvas = None
+        strip = None
+        out_y = 0
+        tile_height = 0
+        for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
+            zi, zl = i_pos // self.vae_ratio, i_len // self.vae_ratio
+            z_row = z[..., zi:zi + zl, :]
+            new_strip = None
+            left_tail = None
+            out_x = 0
+            for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len)):
+                zj, zjl = j_pos // self.vae_ratio, j_len // self.vae_ratio
+                tile = self.decode_latent(z_row[..., zj:zj + zjl])
+                if i > 0:
+                    tile = self._blend(strip[..., :, x_idx[j]:x_idx[j] + x_len[j]], tile,
+                                       y_overlap[i - 1], dim=-2)
+                if j > 0:
+                    tile = self._blend(left_tail, tile, x_overlap[j - 1], dim=-1)
+                left_tail = tile[..., :, -x_overlap[j]:].clone() if j < len(x_idx) - 1 else None
+                if j < len(x_idx) - 1:
+                    tile = tile[..., :, :-x_overlap[j]]
+                if canvas is None:
+                    canvas = torch.empty(*tile.shape[:-2], h_px, w_px,
+                                         dtype=torch.float32, device=tile.device)
+                if i < len(y_idx) - 1:
+                    if new_strip is None:
+                        new_strip = torch.empty(*tile.shape[:-2], y_overlap[i], w_px,
+                                                dtype=torch.float32, device=tile.device)
+                    new_strip[..., :, out_x:out_x + tile.shape[-1]] = tile[..., -y_overlap[i]:, :]
+                    tile = tile[..., :-y_overlap[i], :]
+                canvas[..., out_y:out_y + tile.shape[-2], out_x:out_x + tile.shape[-1]].copy_(tile)
+                tile_height = tile.shape[-2]
+                out_x += tile.shape[-1]
+                del tile
+            strip = new_strip
+            out_y += tile_height
+        return canvas
+
     # -- temporal chunking (mirrors comfy MiniMaxH3VideoVAE.decode_temporal)
 
     def _chunk_plan(self, z_len: int):
@@ -237,7 +310,7 @@ class VaeDecoder:
             t_start = i * self.tokens_chunk_size
             t_end = t_start + self.tokens_chunk_size + self.token_overlap
             clip = z[:, :, t_start:t_end]
-            clip_dec = self.decode_latent(clip)
+            clip_dec = self.decode_latent_tiled(clip)
             for j in range(split_count):
                 f_start = j * chunk_dec
                 f_end = min(f_start + chunk_dec, clip_dec.shape[2])

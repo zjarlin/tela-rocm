@@ -7,7 +7,7 @@ All numbers are wall-clock, single process, `HIP_VISIBLE_DEVICES=1`, PyTorch 2.9
 
 | workload | steps | DiT | text encode | video VAE | audio VAE | total |
 |---|---:|---:|---:|---:|---:|---:|
-| 512×768, 39 frames | 6 | 30 s | 9 s | 9 s | 1.2 s | **44 s** |
+| 512×768, 39 frames | 6 | 30 s | 9 s | 13 s (tiled) | 1.2 s | **48 s** |
 | 512×768, 124 frames | 6 | 140 s | 9 s | 29.3 s | 1.3 s | **190.7 s** |
 | 512×768, 141 frames, **i2v** via the HTTP job API | 6 | — | — | — | — | **374.9 s** (incl. 128 s cold DiT load) |
 
@@ -38,3 +38,13 @@ TE: 5 s to first layer, ~8 s/prompt for 36–99 tokens.
   `ck.registry.set_priority(["cuda","eager"])` works, but `ck.int8_linear(convrot=True)` only
   reaches 54 TOPS vs 120–168 for `_int_mm`.
 * comfy_kitchen's HIP backend does not load here: `libamdhip64.so.7` missing.
+
+## Video VAE decode parity
+
+| comparison | result |
+|---|---|
+| tela `decode_latent_tiled` vs ComfyUI `MiniMaxH3VideoVAE.decode`, same latents | **PSNR 61.19 dB**, mean abs diff 0.00057, max 0.065 |
+| full-frame decode (no spatial tiling) vs tiled | 16 px grid energy 2.25/3.01 → 1.21/1.17 |
+| decode wall clock, 39 frames 512×768 | 13.0 s tiled (vs 9 s untiled) |
+
+The tiled path costs ~4 s per clip at this size and is what removes the grid.

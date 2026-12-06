@@ -28,7 +28,7 @@ of the native tree. Per §4 of the licence, this file records what was changed.
 | activation rotation | fused ConvRot (256-wide Hadamard) kernel | `x @ H` in fp32 per 256-wide group, plus a fp32 fallback for `M < 16` |
 | attention | FlashAttention-2 / SageAttention / Spark | `F.scaled_dot_product_attention` (flash adapter in bf16) |
 | NVFP4 | fused W4A16/W4A8 kernels | dequantize one projection at a time; codes stay on CPU |
-| video VAE decode | fused conv/attention kernels, spatial tiling | plain `conv3d`/`SDPA`, temporal chunking identical, **no spatial tiling** |
+| video VAE decode | fused conv/attention kernels, spatial tiling | plain `conv3d`/`SDPA`, temporal chunking identical, spatial tiling ported after the grid artefact was found (see below) |
 | first-frame conditioning | reference image path is not part of the text-only engine | `VaeEncoder` re-implemented (causal 3D conv, `quant_conv`, single-frame temporal-tap truncation) so `POST /v1/videos/i2v` can encode a still keyframe; measured rel 0.0010 on a 17-frame clip, 0.116 on a single frame (fp16 accumulation) |
 | audio VAE | CUDA BigVGAN | plain `conv1d`/`conv_transpose1d` |
 | scheduler | CLI flags + presets | `render` / `serve` subcommands, one JSON body per request |
@@ -48,6 +48,14 @@ of the native tree. Per §4 of the licence, this file records what was changed.
   slightly softer first frame, not as a structural error.
 * **The text-only CLI path never loads the encoder.** `VaeWeights` keeps `encoder.*` / `quant_conv.*`
   tensors only when the file is opened by `VaeEncoder`; a plain `render` stays at decoder size.
+* **Spatial tiling is mandatory, not an optimisation.** Decoding the full 512×768 frame in one
+  pass leaves a 16 px checkerboard/grid pattern in the output — exactly one VAE patch. Measured on
+  the same latents: full-frame grid energy 2.25/3.01 vs 1.21/1.17 with 256 px windows, and 0.55
+  vs 0.25 luminance std across a flat wall. Upstream hides this by decoding 256 px windows
+  (16×16 latent) with 64 px cross-faded overlaps; `VaeDecoder.decode_latent_tiled` reproduces that
+  and matches ComfyUI's production decode at **PSNR 61.19 dB** (mean |Δ| 0.0006). Lesson: a
+  golden-tensor check on a single 5-token clip also has the grid, so it cannot catch this; only
+  the tiled path differs.
 * **`post_quant_conv` / `quant_conv` run as matmul, not `conv3d`.** Both are 1×1×1 convolutions, i.e. a
   per-voxel channel mix. On this ROCm build `F.conv3d` with a 1×1×1 kernel silently falls back to a CPU
   slow path (measurable stall per decode); the matmul form is numerically identical and stays on the DCU.
