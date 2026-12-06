@@ -185,12 +185,15 @@ def worker():
                                 job.req.get("frames", 124), job.req.get("seed", 0),
                                 job.req.get("steps", 6), audio=job.req.get("audio", True),
                                 progress=progress, image=image)
-            mp4, tmp_mp4 = d / "video.mp4", d / "video.mp4.part"
+            # PyAV infers the container from the suffix, so the temp file must still end in
+            # .mp4 (a ".mp4.part" name raises "Could not determine output format" *after* the
+            # decode, which is the worst possible moment to lose 35 minutes of work).
+            mp4, tmp_mp4 = d / "video.mp4", d / "video.part.mp4"
             save_mp4(px.permute(0, 3, 1, 2).cpu(), str(tmp_mp4))
             tmp_mp4.replace(mp4)
             job.files["video"] = f"/v1/videos/{job.id}/video.mp4"
             if wave is not None:
-                wav, tmp_wav = d / "audio.wav", d / "audio.wav.part"
+                wav, tmp_wav = d / "audio.wav", d / "audio.part.wav"
                 save_wav(wave, str(tmp_wav))
                 tmp_wav.replace(wav)
                 job.files["audio"] = f"/v1/videos/{job.id}/audio.wav"
